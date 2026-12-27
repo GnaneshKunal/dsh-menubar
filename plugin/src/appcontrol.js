@@ -84,8 +84,7 @@ export async function appStart() {
     return null
   }
 
-  const alreadyLoaded = await launchctl(['print', `${domain()}/${APP_LABEL}`]).then((r) => r.ok)
-  if (!alreadyLoaded) {
+  const register = async () => {
     const boot = await launchctl(['bootstrap', domain(), plist])
     if (!boot.ok && !/already bootstrapped|service is already loaded/i.test(boot.message)) {
       throw new Error(`could not load the LaunchAgent: ${boot.message}`)
@@ -100,11 +99,26 @@ export async function appStart() {
     throw new Error('the LaunchAgent registered but the app did not start')
   }
 
+  const loaded = await launchctl(['print', `${domain()}/${APP_LABEL}`]).then((r) => r.ok)
+  if (!loaded) return register()
+
   const kick = await launchctl(['kickstart', `${domain()}/${APP_LABEL}`])
   const afterKick = await waitForRunning(12)
-  if (afterKick) return afterKick
-  throw new Error(`could not start the app: ${kick.message || 'it stayed stopped'}`)
-  return appStatus()
+  // A refused launch can look alive for a moment, so it has to still be there.
+  if (afterKick) {
+    await sleep(1000)
+    const settled = await appStatus()
+    if (settled.running) return settled
+  }
+  // launchd pins the signature it registered, so a rebuilt app is killed at
+  // launch ("Launch Constraint Violation") until the job is registered again.
+  await appStop()
+  for (let i = 0; i < 12 && (await appStatus()).loaded; i += 1) await sleep(250)
+  try {
+    return await register()
+  } catch (error) {
+    throw new Error(`could not start the app: ${kick.message || error.message}`)
+  }
 }
 
 /** Stop the app and unload its LaunchAgent, so it stays stopped. */

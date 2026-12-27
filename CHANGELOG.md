@@ -20,6 +20,8 @@ Works on **dsh 0.4**. Update the plugin and rebuild the app together: the signed
 - **Open DSH in browser** opens signed in. The whale dims while the host is unreachable.
 - Escape and ⌘W remove the Dock icon along with the window.
 - Pasting text with Windows line endings works.
+- **Start** on the plugin page works after the app was rebuilt; launchd refuses a changed binary until
+  its job is registered again.
 - The page reloads if WebKit kills its process, instead of staying empty.
 - Sockets that have not signed in are limited in number and message size.
 

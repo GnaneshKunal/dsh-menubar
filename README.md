@@ -55,6 +55,9 @@ Keep the app alive across logins with a LaunchAgent (`~/Library/LaunchAgents/co.
 <key>RunAtLoad</key><true/>
 ```
 
+After a rebuild, use **Restart** on the plugin page: launchd refuses a changed binary until its job is
+registered again.
+
 First boot mints `~/.dsh/menubar-token` (0600) and reuses it, so the app reconnects with no
 copy-paste and survives host restarts.
 
