@@ -18,6 +18,7 @@ import { BRIDGE_CONFIG_PATH, BRIDGE_PATH, HELLO_TIMEOUT_MS, PING_INTERVAL_MS, SU
 import { resolveToken, tokenFilePath } from './src/token.js'
 import { readPrefs, writePrefs } from './src/prefs.js'
 import { appAct, appStatus } from './src/appcontrol.js'
+import { signedInUrl } from './src/appurl.js'
 import { createHostApi } from './src/hostapi.js'
 import { SwiftBridgeServer } from './src/server.js'
 
@@ -79,6 +80,10 @@ export async function apply(ctx, config = {}) {
       const current = await readPrefs()
       return { ...current, tokenFile, workspacePathResolved: workspacePath }
     },
+    appUrl: () => signedInUrl({ ctx, connection, logger }),
+    // The bridge can mount before the session and login services do. Asked per
+    // call: awaiting it here would deadlock, since this plugin is part of it.
+    ready: () => ctx.get('loader')?.await?.(),
   })
   const server = new SwiftBridgeServer({
     token: resolved.token,
@@ -98,7 +103,6 @@ export async function apply(ctx, config = {}) {
       // dsh 0.4 requires a dsh login on every route by default. The native client
       // has none: it proves itself with the bridge token in its `hello` frame,
       // and nothing is dispatched before that. Older hosts ignore this field.
-      // Do not copy this to the discovery route: its appUrl carries a login token.
       auth: 'anonymous',
       handler: (req, socket, head) => { server.handleUpgrade(req, socket, head) },
     }),
@@ -116,21 +120,10 @@ export async function apply(ctx, config = {}) {
           ? req.headers.host
           : `127.0.0.1:${String(port)}`
         const wsUrl = `ws://${hostHeader}${path}`
-        // The GUI's own page needs a signed browser cookie; the host can mint a
-        // URL carrying this process's launch token, which `GET /` exchanges for
-        // that cookie. Handing it to the app lets a webview boot the real UI.
-        let appUrl
-        try {
-          const base = `http://${hostHeader}/`
-          appUrl = typeof connection.authenticatedUrl === 'function'
-            ? connection.authenticatedUrl(base)
-            : undefined
-        } catch (error) {
-          logger.warn(`menubar bridge: could not build an authenticated app URL (${String(error)})`)
-        }
+        // No signed-in URL here: before dsh 0.4 this route answers anyone, and
+        // that URL is a login. Clients ask `menubar.appUrl` over the bridge.
         const body = JSON.stringify({
           wsUrl,
-          appUrl,
           workspacePath,
           tokenFile,
           methods: SUPPORTED_METHODS,

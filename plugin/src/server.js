@@ -8,9 +8,8 @@
  * the token against the persisted file, then every `rpc` frame dispatches into
  * the host adapter.
  *
- * One active connection at a time: a new authenticated socket replaces the
- * previous one, so a restarted Swift app reconnects without the host holding a
- * stale peer.
+ * Several clients may be connected at once: in the compact window the app and
+ * its page each hold a socket. Stale peers are dropped by the heartbeat.
  *
  * @module dsh-menubar/src/server
  */
@@ -18,10 +17,11 @@
 import { WebSocketServer } from 'ws'
 import {
   CLOSE_BAD_FRAME,
-  CLOSE_REPLACED,
+  CLOSE_BUSY,
   CLOSE_UNAUTHORIZED,
   HELLO_TIMEOUT_MS,
   MAX_FRAME_BYTES,
+  MAX_PENDING_SOCKETS,
   PING_INTERVAL_MS,
   isRecord,
   parseFrame,
@@ -61,9 +61,9 @@ export class SwiftBridgeServer {
     this.logger = logger
     this.helloTimeoutMs = helloTimeoutMs
     this.pingIntervalMs = pingIntervalMs
-    this.wss = new WebSocketServer({ noServer: true })
-    /** @type {import('ws').WebSocket | undefined} */
-    this.active = undefined
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES })
+    /** @type {Set<import('ws').WebSocket>} */
+    this.clients = new Set()
     this.disposed = false
   }
 
@@ -90,11 +90,13 @@ export class SwiftBridgeServer {
    * @returns {void}
    */
   attach(ws) {
-    const previous = this.active
-    this.active = ws
-    if (previous !== undefined && previous.readyState === previous.OPEN) {
-      previous.close(CLOSE_REPLACED, 'replaced by a newer client')
+    const waiting = [...this.clients].filter(client => !client.authed).length
+    if (waiting >= MAX_PENDING_SOCKETS) {
+      ws.on('error', () => {})
+      ws.close(CLOSE_BUSY, 'too many unauthenticated sockets')
+      return
     }
+    this.clients.add(ws)
 
     const controller = new AbortController()
     ws.aborted = controller
@@ -127,7 +129,7 @@ export class SwiftBridgeServer {
       clearTimeout(helloDeadline)
       clearInterval(heartbeat)
       controller.abort(new Error('bridge socket closed'))
-      if (this.active === ws) this.active = undefined
+      this.clients.delete(ws)
     }
 
     ws.on('pong', () => { ws.alive = true })
@@ -300,10 +302,12 @@ export class SwiftBridgeServer {
   close() {
     if (this.disposed) return
     this.disposed = true
-    try {
-      this.active?.close(1001, 'bridge shutting down')
-    } catch { /* already gone */ }
-    this.active = undefined
+    for (const ws of this.clients) {
+      try {
+        ws.close(1001, 'bridge shutting down')
+      } catch { /* already gone */ }
+    }
+    this.clients.clear()
     this.wss.close()
   }
 }

@@ -16,11 +16,12 @@ final class MenubarClient {
     }
 
     private let tokenPath: String
-    private let cookieName = "DSHMenubar"
     private var task: URLSessionWebSocketTask?
     private var receiveLoop: Task<Void, Never>?
     private var pending: [String: CheckedContinuation<Any, Error>] = [:]
     private var handshake: CheckedContinuation<Void, Error>?
+    /// Which attempt `handshake` belongs to, so a late timeout cannot fail a newer one.
+    private var handshakeID = 0
     private var nextID = 0
     private let lock = NSLock()
 
@@ -37,7 +38,7 @@ final class MenubarClient {
     private(set) var connectedURL: String?
     /// Called on the main thread when the socket dies (host restart, sleep).
     var onDisconnect: (() -> Void)?
-    /// Full discovery payload, including the host's pre-authenticated app URL.
+    /// Full discovery payload. Plugins before 0.1.9 put the signed-in URL here.
     private(set) var discoveryPayload: [String: Any] = [:]
 
     init(tokenPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(".dsh/menubar-token")) {
@@ -70,11 +71,17 @@ final class MenubarClient {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             lock.lock()
             handshake = cont
+            handshakeID += 1
+            let attempt = handshakeID
             lock.unlock()
             send(["t": "hello", "token": token, "client": "DSHMenubar"])
             // Guard against a peer that never answers.
             DispatchQueue.global().asyncAfter(deadline: .now() + 8) { [weak self] in
-                self?.failHandshake(BridgeError(code: "timeout", message: "no hello.ok within 8s"))
+                guard let self else { return }
+                self.lock.lock()
+                let current = self.handshakeID == attempt
+                self.lock.unlock()
+                if current { self.failHandshake(BridgeError(code: "timeout", message: "no hello.ok within 8s")) }
             }
         }
     }
@@ -104,7 +111,16 @@ final class MenubarClient {
             var request = URLRequest(url: candidate)
             request.timeoutInterval = 2
             guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let http = response as? HTTPURLResponse
+            else { continue }
+            // dsh 0.4 keeps this route behind its login. A 401 still proves the
+            // plugin is mounted on this port; `hello.ok` supplies the rest.
+            if http.statusCode == 401, let port = candidate.port,
+               let wsURL = URL(string: "ws://127.0.0.1:\(port)/menubar/bridge") {
+                discoveryPayload = [:]
+                return wsURL
+            }
+            guard http.statusCode == 200,
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let wsString = object["wsUrl"] as? String,
                   let wsURL = URL(string: wsString)
@@ -292,8 +308,17 @@ final class MenubarClient {
 
     /// Preferences the host plugin persists (which window surface to use, etc.).
     func prefs() async throws -> [String: Any] {
-        let value = try await rpc("menubar.prefs", [:], timeout: 15)
+        let value = try await rpc("menubar.prefs", [:], timeout: 60)
         return (value as? [String: Any]) ?? [:]
+    }
+
+    /// A URL that opens the dsh interface already signed in.
+    ///
+    /// It is a login, so it is fetched when needed and never logged or stored.
+    func signedInURL() async -> String? {
+        if let value = try? await rpc("menubar.appUrl", [:], timeout: 60) as? [String: Any],
+           let url = value["url"] as? String { return url }
+        return discoveryPayload["appUrl"] as? String
     }
 
     /// Sessions that belong to the bridge's own workspace, newest first.
@@ -371,6 +396,8 @@ final class MenubarClient {
                     @unknown default: break
                     }
                 } catch {
+                    // A socket we already replaced must not take down its successor.
+                    guard self.task === socket else { return }
                     self.failAll(BridgeError(code: "closed", message: error.localizedDescription))
                     self.failHandshake(BridgeError(code: "closed", message: error.localizedDescription))
                     // A host restart drops the socket; without this the app would
@@ -454,6 +481,8 @@ final class MenubarClient {
             let code = frame["code"] as? String ?? "error"
             let message = frame["message"] as? String ?? "unknown host error"
             failAll(BridgeError(code: code, message: message))
+            // Before hello.ok this is the reason we were turned away.
+            failHandshake(BridgeError(code: code, message: message))
         case "ping":
             send(["t": "pong"])
         default:

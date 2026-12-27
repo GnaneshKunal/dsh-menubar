@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var quickAsk: QuickAskController!
     private var menu: NSMenu!
     private var statusMenuItem: NSMenuItem!
+    private var keepOnTopItem: NSMenuItem!
     private let client = MenubarClient()
     private var hotKey: GlobalHotKey!
 
@@ -25,8 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        buildMainMenu()
         quickAsk = QuickAskController()
+        buildMainMenu()   // targets quickAsk, so it has to exist first
         client.onDisconnect = { [weak self] in self?.handleConnectionLoss() }
         setupStatusItem()
         setupHotKey()
@@ -119,6 +120,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Reconnect", action: #selector(reconnect), keyEquivalent: "r")
         menu.addItem(withTitle: "Open DSH in browser", action: #selector(openGUI), keyEquivalent: "o")
         menu.addItem(.separator())
+        keepOnTopItem = menu.addItem(withTitle: "Keep Window on Top", action: #selector(toggleKeepOnTop), keyEquivalent: "")
+        keepOnTopItem.state = quickAsk.keepOnTop ? .on : .off
+        menu.addItem(withTitle: "Reset Window Position", action: #selector(resetWindow), keyEquivalent: "")
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit DSH Quick Ask", action: #selector(quit), keyEquivalent: "q")
         for item in menu.items where item.action != nil { item.target = self }
     }
@@ -141,9 +146,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
+
+    /// Open the interface signed in when the host is reachable; otherwise the
+    /// plain address, which shows the browser's own error or login page.
     @objc private func openGUI() {
-        if let url = URL(string: "http://127.0.0.1:3080") { NSWorkspace.shared.open(url) }
+        Task { @MainActor in
+            let signedIn = connected ? await client.signedInURL() : nil
+            if let url = URL(string: signedIn ?? "http://127.0.0.1:3080") { NSWorkspace.shared.open(url) }
+        }
     }
+
+    @objc private func toggleKeepOnTop() {
+        quickAsk.keepOnTop.toggle()
+        keepOnTopItem.state = quickAsk.keepOnTop ? .on : .off
+    }
+
+    @objc private func resetWindow() { quickAsk.resetFrame() }
     @objc private func reconnect() {
         client.disconnect()
         connected = false
@@ -162,23 +180,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task {
             do {
                 try await client.connect()
-                let token = try client.sharedToken()
-                let url = client.connectedURL ?? ""
                 let workspace = client.workspacePath
-                // Read the stored surface preference before touching the UI.
-                let prefs = (try? await self.client.prefs()) ?? [:]
-                let embedded = (prefs["ui"] as? String) == "embedded"
-                let appUrl = client.discoveryPayload["appUrl"] as? String
-
                 await MainActor.run {
                     self.connected = true
                     self.connecting = false
                     self.updateStatus("connected · \(workspace)")
-                    // Hand the page its credentials once; it owns the socket
-                    // from here so every RPC is plain JS.
-                    self.quickAsk.configure(wsURL: url, token: token, workspacePath: workspace,
-                                            appUrl: appUrl, embedded: embedded)
                 }
+                try await configureWindow(force: true)
             } catch {
                 await MainActor.run {
                     self.connected = false
@@ -187,6 +195,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.connect() }
                 }
             }
+        }
+    }
+
+    /// Point the window at the surface the stored preference asks for.
+    ///
+    /// `force` reloads it even when the choice did not change, which a host
+    /// restart needs: the launch token in the old URL is dead by then.
+    private func configureWindow(force: Bool) async throws {
+        let prefs = (try? await client.prefs()) ?? [:]
+        let embedded = (prefs["ui"] as? String).map { $0 == "embedded" }
+        let needed = await MainActor.run { force || quickAsk.wouldSwitch(to: embedded) }
+        guard needed else { return }
+        let token = try client.sharedToken()
+        let url = client.connectedURL ?? ""
+        let workspace = client.workspacePath
+        let appUrl = await client.signedInURL()
+        await MainActor.run {
+            // Hand the page its credentials once; it owns the socket
+            // from here so every RPC is plain JS.
+            quickAsk.configure(wsURL: url, token: token, workspacePath: workspace,
+                               appUrl: appUrl, embedded: embedded)
         }
     }
 
@@ -203,7 +232,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatus(_ text: String) {
-        DispatchQueue.main.async { self.statusMenuItem?.title = text }
+        DispatchQueue.main.async {
+            self.statusMenuItem?.title = text
+            // A dimmed whale says "offline" without opening the menu.
+            self.statusItem?.button?.appearsDisabled = !self.connected
+        }
     }
 
     // MARK: - Window
@@ -216,6 +249,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         lastToggleAt = Date()
         if quickAsk.isShown { quickAsk.close() } else { quickAsk.present() }
-        if !connected { connect() }
+        if !connected {
+            connect()
+        } else if quickAsk.isShown {
+            // Settings promise a changed surface applies on the next open.
+            Task { try? await configureWindow(force: false) }
+        }
     }
 }

@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.1.9
+
+Works on **dsh 0.4**. Update the plugin and rebuild the app together: the signed-in URL moved.
+
+- **The window is no longer blank on dsh 0.4.** The host moved its signed-in URL and put plugin routes
+  behind its login. The app now asks for the URL over the authenticated bridge (`menubar.appUrl`), and
+  `/menubar/bridge-config` no longer hands it out.
+- **The compact window connects again.** dsh 0.4 refuses sockets from a `file://` page, so ours now
+  loads under the host's own origin. It also stands in when no signed-in URL is available.
+- **The compact window stays connected.** The bridge allowed one client, but the app and its page each
+  hold a socket, so they kept disconnecting each other. Several clients can now be connected.
+- **Host restarts recover.** Calls made while the host is still starting wait for it instead of failing.
+- **Failures say why.** The compact window shows the provider's error instead of "it likely ran tools",
+  and no longer waits forever when the connection drops mid-answer.
+- Changing the **Window** setting applies the next time the window opens, as documented.
+- The window **remembers its position and size**, and can stop floating: right-click the whale for
+  **Keep Window on Top** and **Reset Window Position**.
+- **Open DSH in browser** opens signed in. The whale dims while the host is unreachable.
+- Escape and ⌘W remove the Dock icon along with the window.
+- Pasting text with Windows line endings works.
+- The page reloads if WebKit kills its process, instead of staying empty.
+- Sockets that have not signed in are limited in number and message size.
+
 ## v0.1.8
 
 - **Links open in the browser you configured.** A link click in the window did nothing at all.

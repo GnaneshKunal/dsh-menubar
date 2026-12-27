@@ -51,6 +51,7 @@ that stops answering.
 | `session.cancel` | `{ sessionId }` | Cancels the live turn |
 | `session.list` | `{}` or a host filter | Host session directory |
 | `workspace.list` | — | Host directory: `{ items: [{ workspaceId, path, title, sessionIds }], archivedSessionIds, pinnedSessionIds }` |
+| `menubar.appUrl` | — | `{ url }`: the dsh interface already signed in, or `null`. Treat it as a login |
 | `workspace.create` | `{ path }` | `{ workspace: { workspaceId, … } }` |
 
 ## Discovery
@@ -62,7 +63,8 @@ that stops answering.
   "tokenFile": "…/.dsh/menubar-token", "methods": ["…"] }
 ```
 
-It never returns the token itself — the client reads the 0600 file.
+It never returns the token itself — the client reads the 0600 file — nor a signed-in URL. On dsh 0.4
+the route needs a dsh login; a `401` still tells a native client which port the host is on.
 
 ## Config
 
@@ -77,7 +79,7 @@ It never returns the token itself — the client reads the 0600 file.
 ## Security
 
 The carrier path sits **outside** dsh's `/api` trust fence, so it authenticates itself: bearer
-token in `hello`, constant-time comparison, 0600 token file, one connection at a time. The host
+token in `hello`, constant-time comparison, 0600 token file, a cap on sockets that have not signed in. The host
 still binds loopback only — `dsh web --host 0.0.0.0` is unsupported upstream, and this bridge does
 not weaken that. Do not expose the port through a tunnel without adding your own transport
 security.

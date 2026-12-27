@@ -60,15 +60,17 @@ copy-paste and survives host restarts.
 
 ## Usage
 
-- **⌃⌥Q** toggles the window; the whale in the menu bar does the same. Right-click the whale for
-  status and quit.
+- **⌃⌥Q** toggles the window; the whale in the menu bar does the same, and dims while the host is
+  unreachable. Right-click it for status, **Open DSH in browser** (already signed in), **Keep Window on
+  Top**, **Reset Window Position** and quit.
+- The window reopens where you left it, at the size you left it.
 - The default surface is the **real dsh interface**, so tool cards, approvals, tabs and themes come
   from the shell. A **compact window** — our own transcript and composer — is the alternative.
 - Sessions land in a **`menubar-sessions`** workspace, titled by the Host.
 - **New session per open**; pick an existing one to continue it.
 - **Live streaming** through `session/follow`, not polling; **Stop** issues `session.cancel`.
 - **Paste**: text goes into the focused element on either surface; the compact window also accepts
-  images and text files, read from `NSPasteboard` because a `file://` page gets no files through the
+  images and text files, read from `NSPasteboard` because the page gets no files through the
   DOM paste event.
 - The window is borderless, resizable, draggable, and does not close on outside clicks — ✕ or Escape
   closes it.
@@ -99,7 +101,7 @@ source of truth over two surfaces:
 | `GET/POST /menubar/prefs` | read and write `{ui, workspacePath}` |
 | `GET /menubar/app` | `{running, pid, loaded}` from `launchctl print` |
 | `POST /menubar/app` | `{"action": "start" \| "stop" \| "restart"}` |
-| `GET /menubar/bridge-config` | discovery: `wsUrl`, pre-authenticated `appUrl`, workspace, token file, methods |
+| `GET /menubar/bridge-config` | discovery: `wsUrl`, workspace, token file, methods |
 
 Two rules a client half must follow here, both learned the hard way:
 
@@ -123,10 +125,24 @@ host → client:  {t:"hello.ok", …}          {t:"rpc.result", id, ok, value|er
 
 Methods: `session.create`, `session.prompt`, `session.cancel`, `session.history`, `session.list`,
 `session.models`, `session.selectModel`, `session.follow`, `workspace.list`, `workspace.create`,
-`menubar.prefs`.
+`menubar.prefs`, `menubar.appUrl`.
+
+`menubar.appUrl` answers `{url}`, the dsh interface already signed in. That URL is a login, so it is
+answered only after `hello`, and never by an HTTP route. Several clients may be connected at once.
+
+On dsh 0.4 the HTTP routes above need a dsh login, and a WebSocket from a web page must carry the
+host's own `Origin`; the bridge socket itself needs only the bridge token.
 
 `session.follow` starts a long-lived stream; the Host acknowledges immediately and then pushes
 `assistant-stream` frames (text and reasoning deltas) plus durable `event` entries until `turn/end`.
+
+## Tests
+
+```bash
+cd plugin && npm test              # bridge, sign-in and host API
+cd app && swift test               # window behaviour; briefly shows the window
+node plugin/scripts/probe.mjs      # read-only check against a running host
+```
 
 ## Releasing and being listed
 

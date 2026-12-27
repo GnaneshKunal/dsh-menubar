@@ -28,7 +28,10 @@ export const MAX_FRAME_BYTES = 8 * 1024 * 1024
 /** Close codes the bridge uses for its own failures (application range). */
 export const CLOSE_UNAUTHORIZED = 4001
 export const CLOSE_BAD_FRAME = 4002
-export const CLOSE_REPLACED = 4003
+export const CLOSE_BUSY = 4004
+
+/** Sockets allowed to sit between upgrade and `hello`; the route needs no login. */
+export const MAX_PENDING_SOCKETS = 16
 
 /** Host RPC methods this bridge accepts. Everything else is refused. */
 export const SUPPORTED_METHODS = Object.freeze([
@@ -43,6 +46,7 @@ export const SUPPORTED_METHODS = Object.freeze([
   'session.selectModel',
   'session.follow',
   'menubar.prefs',
+  'menubar.appUrl',
 ])
 
 /**

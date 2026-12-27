@@ -10,10 +10,32 @@ import WebKit
 /// worse result.
 final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, PasteHandling, NSWindowDelegate, NSSearchFieldDelegate {
 
-    private let panel: ChatPanel
+    let panel: ChatPanel
     private let webView: WKWebView
     private var loaded = false
     private var pendingBootstrap: String?
+    /// The last bootstrap, replayed if WebKit's page process dies.
+    private var lastBootstrap: String?
+    /// ui.html is on screen or on its way, so it must not be loaded twice: the
+    /// second load would discard a bootstrap the first one already received.
+    /// Nil while the host's own interface is loaded instead.
+    private var nativeOrigin: URL?
+    /// The surface the preference asked for; `embedded` is the one on screen,
+    /// which differs when the host offers no signed-in URL.
+    private var wantsEmbedded: Bool?
+
+    private static let frameKey = "windowFrame"
+    private static let keepOnTopKey = "keepOnTop"
+    private let fixedSize = ProcessInfo.processInfo.environment["DSHBRIDGE_WINDOW_SIZE"] != nil
+
+    /// Float above other windows (default), or behave like a normal one.
+    var keepOnTop: Bool {
+        get { UserDefaults.standard.object(forKey: Self.keepOnTopKey) as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.keepOnTopKey)
+            panel.level = newValue ? .floating : .normal
+        }
+    }
 
     /// `native` renders Resources/ui.html; `embedded` boots the host's own GUI
     /// inside the window so its real components (chat, tool cards, approvals,
@@ -57,6 +79,7 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
         controller.add(self, name: "dsh")
         panel.pasteTarget = self
+        panel.onClose = { [weak self] in self?.close() }
 
         // Capture page errors from the embedded GUI: a failing boot entry only
         // reports "1 entry did not activate" in the UI, not the reason.
@@ -112,7 +135,7 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
         // A local monitor runs before the event is dispatched, so ⌘V cannot be
         // swallowed by WebKit's DOM paste handling (which reports no files for
-        // a file:// page). Returning nil consumes the event.
+        // our own page). Returning nil consumes the event.
         pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.panel.isVisible else { return event }
             let isPaste = event.modifierFlags.contains(.command)
@@ -131,7 +154,7 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         }
 
         panel.isFloatingPanel = true
-        panel.level = .floating
+        panel.level = keepOnTop ? .floating : .normal
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -233,16 +256,47 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
     func windowDidMove(_ notification: Notification) {
         debugLog("window moved to \(panel.frame.origin)")
+        saveFrame()
     }
 
     // MARK: - Page
 
-    private func loadPage() {
-        guard let url = Bundle.module.url(forResource: "ui", withExtension: "html") else {
+    /// Load the bundled page under the host's own origin.
+    ///
+    /// dsh 0.4 refuses a WebSocket whose `Origin` is not its own address, and a
+    /// `file://` page can never satisfy that. Only the origin is borrowed: the
+    /// markup is ours, so it also renders while the host is down.
+    private func loadPage(origin: URL = QuickAskController.defaultOrigin) {
+        guard let url = Bundle.module.url(forResource: "ui", withExtension: "html"),
+              var html = try? String(contentsOf: url, encoding: .utf8)
+        else {
             debugLog("ui.html missing from bundle")
             return
         }
-        webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        // Relative scripts would now be asked of the host, so they go inline.
+        for name in ["marked.min.js", "purify.min.js"] {
+            let file = url.deletingLastPathComponent().appendingPathComponent("vendor/\(name)")
+            guard let code = try? String(contentsOf: file, encoding: .utf8) else {
+                debugLog("vendor/\(name) missing from bundle")
+                continue
+            }
+            html = html.replacingOccurrences(of: "<script src=\"vendor/\(name)\"></script>",
+                                             with: "<script>\(code)</script>")
+        }
+        nativeOrigin = origin
+        loaded = false
+        webView.loadHTMLString(html, baseURL: origin)
+    }
+
+    private static let defaultOrigin = URL(string: "http://127.0.0.1:3080/")!
+
+    /// The page origin a bridge URL expects: `ws://host:port/x` → `http://host:port/`.
+    static func pageOrigin(of bridge: String) -> URL? {
+        guard var parts = URLComponents(string: bridge) else { return nil }
+        parts.scheme = parts.scheme == "wss" ? "https" : "http"
+        parts.path = "/"
+        parts.query = nil
+        return parts.url
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -259,21 +313,7 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                     await MainActor.run { self?.reportViewport(tag: "boot #\(attempt)") }
                 }
-                // DSHBRIDGE_EVAL runs one snippet after load — used to arrange the
-                // page (e.g. collapse the sidebar) before a snapshot.
-                if let script = ProcessInfo.processInfo.environment["DSHBRIDGE_EVAL"], !script.isEmpty {
-                    await MainActor.run {
-                        self?.webView.evaluateJavaScript(script) { value, error in
-                            debugLog("eval: \(error?.localizedDescription ?? String(describing: value))")
-                        }
-                    }
-                }
-                // DSHBRIDGE_SNAPSHOT_DELAY gives the operator time to arrange the
-                // window (collapse the sidebar, pick a session) before the shot.
-                let delay = Double(ProcessInfo.processInfo.environment["DSHBRIDGE_SNAPSHOT_DELAY"] ?? "2") ?? 2
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                if Task.isCancelled { return }
-                await MainActor.run { self?.maybeSnapshot() }
+                await self?.runDebugHooks()
             }
             return
         }
@@ -282,6 +322,41 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             pendingBootstrap = nil
         }
         debugLog("web ui loaded")
+        concealTask?.cancel()
+        concealTask = Task { [weak self] in await self?.runDebugHooks() }
+    }
+
+    /// The snapshot and eval hooks, on whichever surface finished loading.
+    private func runDebugHooks() async {
+        let environment = ProcessInfo.processInfo.environment
+        // DSHBRIDGE_SNAPSHOT_DELAY gives the page time to settle, or the operator
+        // time to arrange the window, before the shot.
+        let delay = Double(environment["DSHBRIDGE_SNAPSHOT_DELAY"] ?? "2") ?? 2
+        // DSHBRIDGE_EVAL runs one snippet after load — used to arrange the
+        // page (e.g. collapse the sidebar) before a snapshot.
+        if let script = environment["DSHBRIDGE_EVAL"], !script.isEmpty {
+            await MainActor.run {
+                webView.evaluateJavaScript(script) { value, error in
+                    debugLog("eval: \(error?.localizedDescription ?? String(describing: value))")
+                }
+            }
+        }
+        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        if Task.isCancelled { return }
+        await MainActor.run { maybeSnapshot() }
+    }
+
+    /// WebKit runs the page in its own process and may kill it (memory
+    /// pressure, a long sleep), which leaves an empty window until relaunch.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        debugLog("page process died; reloading")
+        loaded = false
+        if embedded {
+            webView.reload()   // the session cookie outlives the process
+        } else {
+            pendingBootstrap = lastBootstrap
+            loadPage(origin: nativeOrigin ?? Self.defaultOrigin)
+        }
     }
 
     // MARK: - Links
@@ -294,10 +369,15 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     /// in this window instead.
     private func openInSystemBrowser(_ url: URL) {
         if NSWorkspace.shared.open(url) {
-            debugLog("opened in system browser: \(url.absoluteString)")
+            debugLog("opened in system browser: \(Self.withoutQuery(url))")
         } else {
-            debugLog("system open failed: \(url.absoluteString)")
+            debugLog("system open failed: \(Self.withoutQuery(url))")
         }
+    }
+
+    /// Queries can carry a login token; logs must not.
+    private static func withoutQuery(_ url: URL) -> String {
+        String(url.absoluteString.split(separator: "?", maxSplits: 1).first ?? "")
     }
 
     /// `scheme://host:port` of an http(s) URL, nil for anything else.
@@ -415,6 +495,7 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
     func windowDidResize(_ notification: Notification) {
         debugLog("window resized to \(panel.frame.size)")
+        saveFrame()
         reportViewport(tag: "resize")
     }
 
@@ -452,14 +533,18 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
     /// Hand the page its token and bridge URL, then let it connect.
     func configure(wsURL: String, token: String, workspacePath: String, appUrl: String?, embedded requested: Bool?) {
-        if let requested, ProcessInfo.processInfo.environment["DSH_MENUBAR_UI"] == nil {
-            embedded = requested
-            panel.dragBandHeight = embedded ? 12 : 38
-        }
+        wantsEmbedded = Self.surface(requested) ?? wantsEmbedded
+        let target = appUrl.flatMap { URL(string: $0) }
+        // Without a signed-in URL the host's own page is a login wall, so the
+        // compact window stands in rather than leaving this one blank.
+        embedded = (wantsEmbedded ?? true) && target != nil
+        panel.dragBandHeight = embedded ? 12 : 38
         closeOverlay.isHidden = !embedded
-        if embedded, let appUrl, let url = URL(string: appUrl) {
+        if embedded, let url = target {
             appURL = url
-            closeOverlay.isHidden = false
+            loaded = false
+            pendingBootstrap = nil
+            nativeOrigin = nil
             webView.load(URLRequest(url: url))
             debugLog("embedded ui: loading \(url.absoluteString.split(separator: "?").first ?? "?")")
             return
@@ -469,13 +554,39 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
               let json = String(data: data, encoding: .utf8)
         else { return }
         let script = "window.dshBootstrap(\(json))"
-        if loaded { evaluate(script) } else { pendingBootstrap = script }
+        lastBootstrap = script
+        let origin = Self.pageOrigin(of: wsURL) ?? Self.defaultOrigin
+        if nativeOrigin == origin, loaded {
+            evaluate(script)
+            return
+        }
+        pendingBootstrap = script
+        if nativeOrigin != origin {
+            concealTask?.cancel()
+            loadPage(origin: origin)
+        }
+    }
+
+    /// The environment override wins; nil means nobody stated a choice.
+    private static func surface(_ requested: Bool?) -> Bool? {
+        switch ProcessInfo.processInfo.environment["DSH_MENUBAR_UI"] {
+        case "native": return false
+        case "embedded": return true
+        default: return requested
+        }
+    }
+
+    /// Whether this preference differs from what is on screen, which includes a
+    /// compact window standing in for an interface that was not available yet.
+    func wouldSwitch(to requested: Bool?) -> Bool {
+        guard let next = Self.surface(requested) else { return false }
+        return next != wantsEmbedded || (next && !embedded)
     }
 
     // MARK: - Presentation
 
     func present() {
-        centerNearTop()
+        if !restoreFrame() { centerNearTop() }
         // An accessory app cannot reliably become the active app, and a web view
         // needs real key focus for typing and ⌘V. Promoting to `.regular` while
         // the window is open is the reliable way to claim focus; the Dock icon
@@ -542,6 +653,38 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         panel.orderOut(nil)
         NSApp.setActivationPolicy(.accessory)
         debugLog("window closed")
+    }
+
+    // MARK: - Frame
+
+    /// Remember where the user left the window. Moves made while it is hidden
+    /// are ours, not theirs.
+    private func saveFrame() {
+        guard panel.isVisible, !fixedSize else { return }
+        UserDefaults.standard.set(NSStringFromRect(panel.frame), forKey: Self.frameKey)
+    }
+
+    /// Put the window back, unless its title strip would land off every screen
+    /// (an unplugged display), where it could not be dragged back.
+    private func restoreFrame() -> Bool {
+        guard !fixedSize, let saved = UserDefaults.standard.string(forKey: Self.frameKey) else { return false }
+        let frame = NSRectFromString(saved)
+        guard frame.width >= panel.minSize.width, frame.height >= panel.minSize.height else { return false }
+        let strip = NSRect(x: frame.minX, y: frame.maxY - 38, width: frame.width, height: 38)
+        let reachable = NSScreen.screens.contains { screen in
+            let overlap = screen.visibleFrame.intersection(strip)
+            return overlap.width >= 120 && overlap.height >= 12
+        }
+        guard reachable else { return false }
+        panel.setFrame(frame, display: false)
+        return true
+    }
+
+    /// Forget the remembered frame and go back to the default one.
+    func resetFrame() {
+        panel.setContentSize(NSSize(width: 640, height: 580))
+        centerNearTop()
+        UserDefaults.standard.removeObject(forKey: Self.frameKey)
     }
 
     private func centerNearTop() {
@@ -635,17 +778,9 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
                 debugLog("embedded paste: \(nonText) non-text item(s) ignored — paste images in the dsh browser window")
             }
             guard let text, !text.isEmpty else { return false }
-            if let data = try? JSONSerialization.data(withJSONObject: [text]),
-               let json = String(data: data, encoding: .utf8),
-               let array = (try? JSONSerialization.jsonObject(with: data)) as? [String],
-               let first = array.first {
-                _ = json
-                let escaped = first
-                    .replacingOccurrences(of: "\\", with: "\\\\")
-                    .replacingOccurrences(of: "\"", with: "\\\"")
-                    .replacingOccurrences(of: "\n", with: "\\n")
-                evaluate("window.dshInsertText && window.dshInsertText(\"\(escaped)\")")
-                debugLog("embedded paste: injected \(first.count) chars")
+            if let script = Self.insertScript(for: text) {
+                evaluate(script)
+                debugLog("embedded paste: injected \(text.count) chars")
                 return true
             }
             return false
@@ -656,6 +791,17 @@ final class QuickAskController: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         else { return false }
         evaluate("window.dshNativePaste ? window.dshNativePaste(\(json)) : null")
         return true
+    }
+
+    /// The page call that types `text` into the focused element.
+    ///
+    /// JSON is the escaping: hand-rolled quoting missed \r, so text with
+    /// Windows line endings was a syntax error and vanished.
+    static func insertScript(for text: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: [text]),
+              let json = String(data: data, encoding: .utf8)
+        else { return nil }
+        return "window.dshInsertText && window.dshInsertText(\(json)[0])"
     }
 
     /// Automation hook used for headless verification.
@@ -688,17 +834,25 @@ protocol PasteHandling: AnyObject {
 /// intercepted here.
 ///
 /// WebKit's paste event does not reliably expose image and file clipboard
-/// payloads to a file:// page, so the panel reads `NSPasteboard` itself and
+/// payloads to the page, so the panel reads `NSPasteboard` itself and
 /// injects the result into the page. Text, images and file URLs all take the
 /// same path, and the page never needs a clipboard permission.
 final class ChatPanel: NSPanel {
     weak var pasteTarget: PasteHandling?
+    /// Every way of closing goes through the controller, which also drops the
+    /// Dock icon that `present()` claimed.
+    var onClose: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     override func cancelOperation(_ sender: Any?) {
-        close()
+        onClose?()
+    }
+
+    /// ⌘W. A borderless panel has no close button, so AppKit's version beeps.
+    override func performClose(_ sender: Any?) {
+        onClose?()
     }
 
     /// Drag from the title strip, before the web view can consume the press.

@@ -13,6 +13,7 @@ let package = Package(
                 .copy("Resources/vendor"),
                 .copy("Resources/whale.svg")
             ]
-        )
+        ),
+        .testTarget(name: "DSHMenubarTests", dependencies: ["DSHMenubar"], path: "Tests/DSHMenubarTests")
     ]
 )

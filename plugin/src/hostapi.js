@@ -26,9 +26,12 @@ const EMPTY_WIRE_UPLINK = {
  * @param {object} options.connection Host Connection service (`ctx.connection`).
  * @param {string} options.workspacePath dedicated workspace directory, or '' to opt out.
  * @param {{ info: Function, warn: Function }} options.logger plugin logger.
+ * @param {() => Promise<object>} [options.prefs] stored preferences.
+ * @param {() => string | undefined} [options.appUrl] signed-in interface URL.
+ * @param {() => Promise<unknown> | undefined} [options.ready] settles once the host has booted.
  * @returns {{ call: Function, ensureWorkspace: Function }} the adapter.
  */
-export function createHostApi({ gateway, connection, workspacePath, logger, prefs }) {
+export function createHostApi({ gateway, connection, workspacePath, logger, prefs, appUrl, ready }) {
   // One owner Peer speaks for every call and stream this bridge opens: the
   // bridge authenticates its own client with a bearer token, then acts as the
   // local operator who owns this Host.
@@ -184,6 +187,18 @@ export function createHostApi({ gateway, connection, workspacePath, logger, pref
   }
 
   /**
+   * Hold a call back while the host is still starting, so a client that
+   * reconnects during a restart is not told its services are missing. A plugin
+   * that failed to load is not this call's problem.
+   * @returns {Promise<void>} resolves when the host has settled.
+   */
+  async function booted() {
+    try {
+      await ready?.()
+    } catch { /* the call reports whatever is actually missing */ }
+  }
+
+  /**
    * Dispatch one bridge call.
    *
    * @param {object} call the bridge call.
@@ -194,6 +209,7 @@ export function createHostApi({ gateway, connection, workspacePath, logger, pref
    * @returns {Promise<unknown>} the method value.
    */
   async function call({ rpcId, method, payload, signal }) {
+    await booted()
     switch (method) {
       case 'workspace.list':
         return workspaceList(signal)
@@ -248,6 +264,11 @@ export function createHostApi({ gateway, connection, workspacePath, logger, pref
         if (typeof prefs === 'function') return prefs()
         throw notFound(method)
 
+      // A login for the interface, so it is only ever answered after `hello`.
+      case 'menubar.appUrl':
+        if (typeof appUrl === 'function') return { url: appUrl() ?? null }
+        throw notFound(method)
+
       case 'session.history':
         return sessionHistory(payload, signal)
 
@@ -292,6 +313,7 @@ export function createHostApi({ gateway, connection, workspacePath, logger, pref
     if (typeof sessionId !== 'string' || sessionId.length === 0) {
       throw badRequest('session.follow requires a non-empty sessionId')
     }
+    await booted()
     const controller = new AbortController()
     const combined = AbortSignal.any([signal, controller.signal])
     const source = await openWireStream('session/follow', {

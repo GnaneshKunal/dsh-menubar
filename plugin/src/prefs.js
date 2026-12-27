@@ -35,7 +35,7 @@ export async function readPrefs() {
     const raw = await readFile(prefsFilePath(), 'utf8')
     const parsed = JSON.parse(raw)
     return {
-      ui: parsed.ui === 'embedded' ? 'embedded' : 'native',
+      ui: parsed.ui === 'native' ? 'native' : defaults.ui,
       workspacePath: typeof parsed.workspacePath === 'string' && parsed.workspacePath.length > 0
         ? parsed.workspacePath
         : defaults.workspacePath,

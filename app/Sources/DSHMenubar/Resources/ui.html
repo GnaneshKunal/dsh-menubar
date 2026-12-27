@@ -243,12 +243,22 @@ function post(type, extra) {
 /* ------------------------------------------------ transport */
 function connect() {
   if (!state.wsUrl || !state.token) { setStatus("no bridge config", "err"); return; }
+  // A host restart re-runs this; the old socket must not report over the new one.
+  const previous = state.ws;
   const ws = new WebSocket(state.wsUrl);
   state.ws = ws;
+  if (previous) previous.close();
   ws.onopen = () => ws.send(JSON.stringify({ t: "hello", token: state.token, client: "webview" }));
-  ws.onmessage = (event) => handle(JSON.parse(event.data));
-  ws.onclose = () => { state.ready = false; setStatus("disconnected", "err"); };
-  ws.onerror = () => setStatus("connection error", "err");
+  ws.onmessage = (event) => { if (state.ws === ws) handle(JSON.parse(event.data)); };
+  ws.onclose = () => {
+    if (state.ws !== ws) return;
+    state.ready = false;
+    setStatus("disconnected", "err");
+    for (const slot of state.pending.values()) slot.reject(new Error("bridge disconnected"));
+    state.pending.clear();
+    finishStream("bridge disconnected");
+  };
+  ws.onerror = () => { if (state.ws === ws) setStatus("connection error", "err"); };
 }
 
 function handle(frame) {
@@ -459,6 +469,12 @@ async function loadHistory(sessionId) {
       const last = turns[turns.length - 1];
       if (last && !last.answer && text && text.trim()) last.answer = text;
     }
+
+    if (event.type === "turn/end") {
+      const last = turns[turns.length - 1];
+      const failure = turnFailure(event);
+      if (last && !last.answer && failure) { last.answer = "⚠︎ " + failure; last.failed = true; }
+    }
   }
 
   state.exchanges = turns;
@@ -520,8 +536,9 @@ function onFollowFrame(payload) {
     return;
   }
   if (payload.type === "follow-error") {
-    log("follow error: " + ((payload.error && payload.error.message) || "unknown"));
-    finishStream();
+    const reason = (payload.error && payload.error.message) || "the live stream failed";
+    log("follow error: " + reason);
+    finishStream(reason);
     return;
   }
   if (payload.type === "event" && payload.event) {
@@ -533,7 +550,7 @@ function onFollowFrame(payload) {
       scheduleRender();
       return;
     }
-    if (event.type === "turn/end") finishStream();
+    if (event.type === "turn/end") finishStream(turnFailure(event));
   }
 }
 
@@ -549,11 +566,22 @@ async function stopTurn() {
   finishStream();
 }
 
-function finishStream() {
+function finishStream(failure) {
   if (!stream.active) return;
   const resolve = stream.resolve;
   resetStream();
-  if (resolve) resolve();
+  if (resolve) resolve(failure);
+}
+
+/// Why a turn failed, or undefined when it did not. Providers wrap their
+/// message as `402: {"message": …}`; the sentence inside is the useful part.
+function turnFailure(event) {
+  const reason = event.data && event.data.reason;
+  if (!reason || reason.kind !== "error") return undefined;
+  const raw = String((reason.error && reason.error.message) || "the turn failed");
+  const match = raw.match(/^([^{]*): (\{.*)$/s);
+  if (!match) return raw;
+  try { return match[1] + ": " + (JSON.parse(match[2]).message || match[2]); } catch (_) { return raw; }
 }
 
 /* ------------------------------------------------ attachments *//* ------------------------------------------------ attachments */
@@ -724,7 +752,7 @@ async function send() {
     await rpc("session.follow", { sessionId }, 30000);
 
     await rpc("session.prompt", { sessionId, content: parts });
-    await settled;
+    const failure = await settled;
 
     // The log is authoritative for the settled answer; the stream only made it
     // readable while it was being produced.
@@ -732,6 +760,7 @@ async function send() {
       const snapshot = await history(sessionId);
       if (snapshot.last && snapshot.last.trim()) turn.answer = snapshot.last;
     } catch (error) { log("final history failed: " + error.message); }
+    if (failure && !(turn.answer && turn.answer.trim())) throw new Error(failure);
     if (!turn.answer || !turn.answer.trim()) turn.answer = "(the turn finished without text — it likely ran tools)";
     renderTranscript();
     post("answer", { text: turn.answer });
@@ -774,22 +803,6 @@ window.dshBootstrap = function (config) {
   connect();
 };
 window.dshFocus = function () { $("input").focus(); };
-
-/// Called on every reopen: the window is sticky, so a reopen starts a new
-/// conversation. Picking a session in the header still continues that one.
-window.dshReset = function () {
-  state.sessionId = null;
-  state.exchanges = [];
-  state.attachments = [];
-  state.busy = false;
-  $("input").innerText = "";
-  $("send").disabled = false;
-  chipsRender();
-  renderTranscript();
-  renderSessions();
-  document.title = "DSH";
-  log("reset: new session for this open");
-};
 
 /// Called on every reopen: the window is sticky, so a reopen is a new
 /// conversation. Picking a session in the header still continues that one.
