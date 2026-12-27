@@ -255,7 +255,13 @@ export function createHostApi({ gateway, connection, workspacePath, logger, pref
       // that makes the choice stick: both are the host's own Remotes, so the
       // selection lands in the session log exactly as a GUI selection would.
       case 'session.models':
-        return invoke({ namespace: 'session', method: 'modelCatalog', args: {}, signal })
+        // dsh 0.4 moved the catalog from `session/modelCatalog` to `models/catalog`.
+        try {
+          return await invoke({ namespace: 'models', method: 'catalog', args: {}, signal })
+        } catch (error) {
+          if (failure(error).code !== 'gateway/invocation-unavailable') throw error
+          return invoke({ namespace: 'session', method: 'modelCatalog', args: {}, signal })
+        }
 
       case 'session.selectModel':
         if (!isRecord(payload) || typeof payload.sessionId !== 'string' || payload.sessionId.length === 0) {

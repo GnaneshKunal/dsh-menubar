@@ -95,6 +95,11 @@ export async function apply(ctx, config = {}) {
   ctx.effect(
     () => ctx.webServer.registerUpgrade({
       path,
+      // dsh 0.4 requires a dsh login on every route by default. The native client
+      // has none: it proves itself with the bridge token in its `hello` frame,
+      // and nothing is dispatched before that. Older hosts ignore this field.
+      // Do not copy this to the discovery route: its appUrl carries a login token.
+      auth: 'anonymous',
       handler: (req, socket, head) => { server.handleUpgrade(req, socket, head) },
     }),
     'menubar: bridge upgrade route',
